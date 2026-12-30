@@ -1,0 +1,6 @@
+{
+  "serverName": "Mon serveur",
+  "logDays": 14,
+  "extendedScan": true,
+  "colors": { "0": "2ECC71", "1": "F1C40F", "2": "E67E22", "3": "E74C3C" }
+}
