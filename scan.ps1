@@ -14,12 +14,14 @@ param(
 
 $ErrorActionPreference = 'Stop'
 $ProgressPreference = 'SilentlyContinue'
+[Net.ServicePointManager]::Expect100Continue = $false
 [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
 Add-Type -AssemblyName System.IO.Compression, System.Net.Http, System.Drawing
 
 $Latin1 = [Text.Encoding]::GetEncoding(28591)
 $Findings = New-Object Collections.ArrayList
 $ReadErrors = New-Object Collections.ArrayList
+$VersionJars = New-Object Collections.ArrayList
 $LevelNames = @{ 0 = 'RIEN DÉTECTÉ'; 1 = 'À VÉRIFIER'; 2 = 'SUSPECT'; 3 = 'TRICHE DÉTECTÉE' }
 $LevelTags = @{ 0 = 'OK'; 1 = 'A VERIFIER'; 2 = 'SUSPECT'; 3 = 'TRICHE' }
 
@@ -69,28 +71,19 @@ function Open-Shared([string]$Path) {
     return New-Object IO.FileStream($Path, [IO.FileMode]::Open, [IO.FileAccess]::Read, ([IO.FileShare]::ReadWrite -bor [IO.FileShare]::Delete))
 }
 
-function Get-Sha1($Stream) {
-    $sha = [Security.Cryptography.SHA1]::Create()
-    try { $Stream.Position = 0; return ([BitConverter]::ToString($sha.ComputeHash($Stream)) -replace '-', '').ToLower() } finally { $sha.Dispose(); $Stream.Position = 0 }
-}
-
 function Read-EntryBytes($Entry) {
     $s = $Entry.Open()
     $m = New-Object IO.MemoryStream
     try { $s.CopyTo($m); return , $m.ToArray() } finally { $s.Dispose(); $m.Dispose() }
 }
 
-function Read-EntryText($Entry) { return [Text.Encoding]::UTF8.GetString((Read-EntryBytes $Entry)).TrimStart([char]0xFEFF) }
-
 function Find-CheatByName([string]$Name) {
+    if (-not $AnyCheat.IsMatch($Name)) { return $null }
     foreach ($c in $Sig.cheats) { if ($c.names -and $Name -match $c.names) { return $c } }
     return $null
 }
 
-function Find-CheatById([string]$Id) {
-    foreach ($c in $Sig.cheats) { if (@($c.ids) -contains $Id) { return $c } }
-    return $null
-}
+function Find-CheatById([string]$Id) { if ($Id) { return $CheatIds[$Id] } }
 
 # Site d'origine d'un téléchargement (noté par Windows). On ne garde que le nom du site.
 function Get-DownloadHost([string]$Path) {
@@ -104,81 +97,231 @@ function Get-DownloadHost([string]$Path) {
     return ''
 }
 
-# ---------------------------------------------------------------- Lecture d'un mod
+# ---------------------------------------------------------------- Moteur rapide
+# Compilé au lancement : lit les fichiers sur plusieurs coeurs à la fois. Il ne fait que lire.
 
-function Read-ModArchive($Stream, [int]$Depth, [bool]$Deep) {
-    $r = [pscustomobject]@{
-        Id = ''; Name = ''; Version = ''; Loader = ''; Classes = 0; ShortClasses = 0; Partial = $false
-        Cheats = New-Object Collections.Generic.HashSet[string]
-        Words = New-Object Collections.Generic.HashSet[string]
-        Nested = New-Object Collections.Generic.HashSet[string]
+$EngineCode = @'
+using System; using System.IO; using System.IO.Compression; using System.Text; using System.Text.RegularExpressions;
+using System.Collections.Generic; using System.Diagnostics; using System.Security.Cryptography; using System.Threading.Tasks;
+using System.Web.Script.Serialization;
+
+namespace McVerif {
+  public class Jar {
+    public string Path = "", Sha1 = "", Error = "", Id = "", Name = "", Version = "", Loader = "";
+    public bool IsZip, Partial; public int Classes, ShortClasses;
+    public HashSet<string> Cheats = new HashSet<string>(), Words = new HashSet<string>(), Nested = new HashSet<string>(), Names = new HashSet<string>();
+  }
+  public class Log {
+    public string Path = "", Error = ""; public bool Truncated;
+    public HashSet<string> Users = new HashSet<string>(), ChatTags = new HashSet<string>(), Files = new HashSet<string>(), FolderFiles = new HashSet<string>();
+    public Dictionary<string, string> Loaded = new Dictionary<string, string>(), Nested = new Dictionary<string, string>(), Packages = new Dictionary<string, string>();
+  }
+  public static class Engine {
+    static readonly Encoding Latin1 = Encoding.GetEncoding(28591);
+    static ParallelOptions Par() { var o = new ParallelOptions(); o.MaxDegreeOfParallelism = Math.Max(2, Environment.ProcessorCount - 1); return o; }
+    static FileStream Open(string p) { return new FileStream(p, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete, 1 << 16); }
+
+    // ---- Mods
+    public static Jar[] Hash(string[] paths) {
+      var res = new Jar[paths.Length];
+      Parallel.For(0, paths.Length, Par(), i => {
+        var j = new Jar(); j.Path = paths[i]; res[i] = j;
+        try {
+          using (var f = Open(paths[i])) {
+            j.IsZip = f.ReadByte() == 0x50 && f.ReadByte() == 0x4B;
+            f.Position = 0;
+            using (var sha = SHA1.Create()) j.Sha1 = BitConverter.ToString(sha.ComputeHash(f)).Replace("-", "").ToLowerInvariant();
+          }
+        } catch (Exception e) { j.Error = e.Message; }
+      });
+      return res;
     }
-    $timer = [Diagnostics.Stopwatch]::StartNew()
-    $zip = New-Object IO.Compression.ZipArchive($Stream, [IO.Compression.ZipArchiveMode]::Read, $true)
-    try {
-        foreach ($e in $zip.Entries) {
-            $n = $e.FullName
+
+    class Words {
+      public string[] Labels; public Regex[] Rx; public Regex Any; public HashSet<string> Seen = new HashSet<string>(); public Jar Jar;
+      public void Add(string s) { Seen.Add(s); if (Seen.Count > 40000) Flush(); }
+      public void Flush() {
+        if (Seen.Count == 0) return;
+        Test(string.Join("\n", Seen)); Seen.Clear();
+      }
+      public void Test(string text) {
+        if (!Any.IsMatch(text)) return;
+        for (int i = 0; i < Rx.Length; i++) if (!Jar.Words.Contains(Labels[i]) && Rx[i].IsMatch(text)) Jar.Words.Add(Labels[i]);
+      }
+    }
+
+    public static void Scan(Jar[] jars, string[] labels, string[] patterns, string[] packages, string[] packageNames) {
+      var opt = RegexOptions.Compiled | RegexOptions.IgnoreCase | RegexOptions.CultureInvariant;
+      var rx = new Regex[patterns.Length];
+      for (int i = 0; i < rx.Length; i++) rx[i] = new Regex(patterns[i], opt);
+      var any = new Regex(string.Join("|", patterns), opt);
+      Parallel.ForEach(System.Collections.Concurrent.Partitioner.Create(jars, true), Par(), j => {
+        var w = new Words(); w.Labels = labels; w.Rx = rx; w.Any = any; w.Jar = j;
+        try { using (var f = Open(j.Path)) ScanZip(f, 0, j, w, packages, packageNames, Stopwatch.StartNew()); w.Flush(); }
+        catch (Exception e) { j.Error = e.Message; }
+      });
+    }
+
+    static byte[] Bytes(ZipArchiveEntry e) { using (var s = e.Open()) using (var m = new MemoryStream((int)Math.Min(e.Length, 1 << 26))) { s.CopyTo(m); return m.ToArray(); } }
+    static string Clean(object o) { var s = o as string ?? ""; return s.StartsWith("${") ? "" : s; }
+    static string Find(string t, string rx) { var m = Regex.Match(t, rx, RegexOptions.Multiline); return m.Success ? Clean(m.Groups[1].Value) : ""; }
+
+    static void ScanZip(Stream s, int depth, Jar j, Words w, string[] pk, string[] pn, Stopwatch t) {
+      string id = "", name = "", ver = "", loader = "";
+      using (var zip = new ZipArchive(s, ZipArchiveMode.Read, true)) foreach (var e in zip.Entries) {
+        string n = e.FullName;
+        try {
+          bool cls = n.EndsWith(".class", StringComparison.OrdinalIgnoreCase), json = n.EndsWith(".json", StringComparison.OrdinalIgnoreCase);
+          if (n == "fabric.mod.json" || (n == "quilt.mod.json" && id == "")) {
+            string x = Encoding.UTF8.GetString(Bytes(e)).TrimStart('\uFEFF'); bool q = n[0] == 'q';
+            loader = q ? "Quilt" : "Fabric";
             try {
-                if ($n -eq 'fabric.mod.json' -or $n -eq 'quilt.mod.json') {
-                    $text = Read-EntryText $e
-                    $isQuilt = $n -eq 'quilt.mod.json'
-                    if ($r.Id -and $isQuilt) { continue }
-                    $r.Loader = if ($isQuilt) { 'Quilt' } else { 'Fabric' }
-                    try {
-                        $j = $text | ConvertFrom-Json
-                        if ($isQuilt) { $r.Id = "$($j.quilt_loader.id)"; $r.Name = "$($j.quilt_loader.metadata.name)"; $r.Version = "$($j.quilt_loader.version)" }
-                        else { $r.Id = "$($j.id)"; $r.Name = "$($j.name)"; $r.Version = "$($j.version)"; foreach ($p in $j.provides) { if ($p) { [void]$r.Nested.Add("$p") } } }
-                    } catch {
-                        if ($text -match '"id"\s*:\s*"([^"]+)"') { $r.Id = $Matches[1] }
-                        if ($text -match '"version"\s*:\s*"([^"]+)"') { $r.Version = $Matches[1] }
-                    }
-                }
-                elseif (($n -eq 'META-INF/mods.toml' -or $n -eq 'META-INF/neoforge.mods.toml') -and -not $r.Id) {
-                    $text = Read-EntryText $e
-                    $r.Loader = if ($n -like '*neoforge*') { 'NeoForge' } else { 'Forge' }
-                    $at = $text.IndexOf('[[mods]]'); if ($at -ge 0) { $text = $text.Substring($at) }
-                    if ($text -match '(?m)^\s*modId\s*=\s*["'']([^"'']+)') { $r.Id = $Matches[1] }
-                    if ($text -match '(?m)^\s*displayName\s*=\s*["'']([^"'']+)') { $r.Name = $Matches[1] }
-                    if ($text -match '(?m)^\s*version\s*=\s*["'']([^"'']+)') { $r.Version = $Matches[1] }
-                }
-                elseif ($n -eq 'mcmod.info' -and -not $r.Id) {
-                    $text = Read-EntryText $e
-                    $r.Loader = 'Forge (ancien)'
-                    if ($text -match '"modid"\s*:\s*"([^"]+)"') { $r.Id = $Matches[1] }
-                    if ($text -match '"name"\s*:\s*"([^"]+)"') { $r.Name = $Matches[1] }
-                    if ($text -match '"version"\s*:\s*"([^"]+)"') { $r.Version = $Matches[1] }
-                }
-                elseif ($n -like '*.jar') {
-                    if ($Depth -ge 3 -or $e.Length -gt 60MB) { $r.Partial = $true; continue }
-                    $m = New-Object IO.MemoryStream(, (Read-EntryBytes $e))
-                    try { $sub = Read-ModArchive $m ($Depth + 1) $Deep } finally { $m.Dispose() }
-                    if ($sub.Id) { [void]$r.Nested.Add($sub.Id) }
-                    foreach ($x in $sub.Nested) { [void]$r.Nested.Add($x) }
-                    foreach ($x in $sub.Cheats) { [void]$r.Cheats.Add($x) }
-                    foreach ($x in $sub.Words) { [void]$r.Words.Add($x) }
-                    if ($sub.Partial) { $r.Partial = $true }
-                }
-                elseif ($n -like '*.class') {
-                    $r.Classes++
-                    if ($e.Name.Length -le 9 -and $n -notlike 'notch/*') { $r.ShortClasses++ }
-                    foreach ($p in $PackageMap.Keys) { if ($n.StartsWith($p, [StringComparison]::OrdinalIgnoreCase)) { [void]$r.Cheats.Add($PackageMap[$p]) } }
-                }
-                if ($Deep -and ($n -like '*.class' -or $n -like '*.json')) {
-                    if ($e.Length -gt 3MB -or $timer.Elapsed.TotalSeconds -gt 25) { $r.Partial = $true; continue }
-                    $body = $Latin1.GetString((Read-EntryBytes $e))
-                    if ($WordsRegex.IsMatch($body)) {
-                        foreach ($w in $Sig.strings) { if ($body -match $w.regex) { [void]$r.Words.Add($w.label) } }
-                    }
-                }
-            } catch { $r.Partial = $true }
+              var d = (Dictionary<string, object>)new JavaScriptSerializer().DeserializeObject(x); object v;
+              if (q) { d = (Dictionary<string, object>)d["quilt_loader"]; if (d.TryGetValue("metadata", out v) && v is Dictionary<string, object>) { object nm; if (((Dictionary<string, object>)v).TryGetValue("name", out nm)) name = Clean(nm); } }
+              else if (d.TryGetValue("name", out v)) name = Clean(v);
+              if (d.TryGetValue("id", out v)) id = Clean(v);
+              if (d.TryGetValue("version", out v)) ver = Clean(v);
+              if (d.TryGetValue("provides", out v) && v is object[]) foreach (var p in (object[])v) if (p is string) j.Nested.Add((string)p);
+            } catch { id = Find(x, "\"id\"\\s*:\\s*\"([^\"]+)\""); ver = Find(x, "\"version\"\\s*:\\s*\"([^\"]+)\""); name = Find(x, "\"name\"\\s*:\\s*\"([^\"]+)\""); }
+          } else if ((n == "META-INF/mods.toml" || n == "META-INF/neoforge.mods.toml") && id == "") {
+            string x = Encoding.UTF8.GetString(Bytes(e)); int at = x.IndexOf("[[mods]]", StringComparison.Ordinal); if (at > 0) x = x.Substring(at);
+            loader = n.Contains("neoforge") ? "NeoForge" : "Forge";
+            id = Find(x, "^\\s*modId\\s*=\\s*[\"']([^\"']+)"); name = Find(x, "^\\s*displayName\\s*=\\s*[\"']([^\"']+)"); ver = Find(x, "^\\s*version\\s*=\\s*[\"']([^\"']+)");
+          } else if (n == "mcmod.info" && id == "") {
+            string x = Encoding.UTF8.GetString(Bytes(e)); loader = "Forge (ancien)";
+            id = Find(x, "\"modid\"\\s*:\\s*\"([^\"]+)\""); name = Find(x, "\"name\"\\s*:\\s*\"([^\"]+)\""); ver = Find(x, "\"version\"\\s*:\\s*\"([^\"]+)\"");
+          } else if (n.EndsWith(".jar", StringComparison.OrdinalIgnoreCase)) {
+            if (depth >= 4 || e.Length > 80L << 20) { j.Partial = true; continue; }
+            using (var m = new MemoryStream(Bytes(e))) ScanZip(m, depth + 1, j, w, pk, pn, t);
+          }
+          if (cls) {
+            j.Classes++;
+            if (e.Name.Length <= 9 && !n.StartsWith("notch/", StringComparison.Ordinal)) j.ShortClasses++;
+            for (int i = 0; i < pk.Length; i++) if (n.StartsWith(pk[i], StringComparison.OrdinalIgnoreCase)) j.Cheats.Add(pn[i]);
+          }
+          if (cls || json) {
+            if (e.Length > 4 << 20 || t.Elapsed.TotalSeconds > 20) { j.Partial = true; continue; }
+            var b = Bytes(e);
+            if (json) w.Test(Encoding.UTF8.GetString(b)); else if (!Pool(b, w)) w.Test(Latin1.GetString(b));
+          }
+        } catch { j.Partial = true; }
+      }
+      if (depth == 0) { j.Id = id; j.Name = name; j.Version = ver; j.Loader = loader; } else if (id != "") j.Nested.Add(id);
+      if (name != "") j.Names.Add(name);
+    }
+
+    // Lit uniquement les textes d'une classe Java (noms, messages), sans décoder le reste.
+    static bool Pool(byte[] b, Words w) {
+      if (b.Length < 10 || b[0] != 0xCA || b[1] != 0xFE || b[2] != 0xBA || b[3] != 0xBE) return false;
+      int n = (b[8] << 8) | b[9], p = 10;
+      for (int i = 1; i < n; i++) {
+        if (p + 2 >= b.Length) return false;
+        switch (b[p]) {
+          case 1: int l = (b[p + 1] << 8) | b[p + 2]; if (p + 3 + l > b.Length) return false; if (l >= 3) w.Add(Latin1.GetString(b, p + 3, l)); p += 3 + l; break;
+          case 3: case 4: case 9: case 10: case 11: case 12: case 17: case 18: p += 5; break;
+          case 5: case 6: p += 9; i++; break;
+          case 7: case 8: case 16: case 19: case 20: p += 3; break;
+          case 15: p += 4; break;
+          default: return false;
         }
-    } finally { $zip.Dispose() }
-    if ($r.Name -match '^\$\{') { $r.Name = '' }
-    if ($r.Version -match '^\$\{') { $r.Version = '' }
-    $c = Find-CheatById $r.Id; if ($c) { [void]$r.Cheats.Add($c.name) }
-    if ($r.Name) { $c = Find-CheatByName $r.Name; if ($c) { [void]$r.Cheats.Add($c.name) } }
-    return $r
+      }
+      return true;
+    }
+
+    // ---- Logs
+    static readonly Regex Top = new Regex(@"^\t- ([a-z][a-z0-9_-]+) (\S+)", RegexOptions.Compiled), Sub = new Regex(@"^\t[ |]*(?:\\|\|)-- ([a-z][a-z0-9_-]+) (\S+)", RegexOptions.Compiled);
+    static readonly Regex OldList = new Regex(@"Loading \d+ mods?: (.+)$", RegexOptions.Compiled), OldItem = new Regex(@"([a-z][a-z0-9_-]+)@([^\s,]+)", RegexOptions.Compiled);
+    static readonly Regex User = new Regex(@"Setting user: (\w{2,16})", RegexOptions.Compiled), ModFile = new Regex("ound (?:valid )?mod file \"?([^\"]+?\\.jar)", RegexOptions.Compiled);
+
+    public static Log[] ReadLogs(string[] paths, string chatPattern, string[] packages) {
+      var chat = new Regex(chatPattern, RegexOptions.Compiled | RegexOptions.IgnoreCase);
+      var parts = new List<string>(); foreach (var p in packages) parts.Add(Regex.Escape(p).Replace("/", "[./]"));
+      var pack = new Regex(string.Join("|", parts), RegexOptions.Compiled);
+      var res = new Log[paths.Length];
+      Parallel.For(0, paths.Length, Par(), i => {
+        var g = new Log(); g.Path = paths[i]; res[i] = g; long total = 0;
+        try {
+          using (var f = Open(paths[i])) using (Stream src = paths[i].EndsWith(".gz", StringComparison.OrdinalIgnoreCase) ? (Stream)new GZipStream(f, CompressionMode.Decompress) : f)
+          using (var r = new StreamReader(src, Encoding.UTF8)) {
+            string x; Match m;
+            while ((x = r.ReadLine()) != null) {
+              total += x.Length; if (total > 80L << 20) { g.Truncated = true; break; }
+              // Le chat est ignoré, sauf les messages affichés par un cheat connu.
+              if (x.IndexOf("[CHAT]", StringComparison.Ordinal) >= 0) { m = chat.Match(x); if (m.Success) g.ChatTags.Add(m.Groups[1].Value); continue; }
+              if (x.Length > 3 && x[0] == '\t') {
+                if ((m = Top.Match(x)).Success) { g.Loaded[m.Groups[1].Value] = m.Groups[2].Value; continue; }
+                if ((m = Sub.Match(x)).Success) { g.Nested[m.Groups[1].Value] = m.Groups[2].Value; continue; }
+              }
+              if (x.IndexOf("Setting user: ", StringComparison.Ordinal) >= 0 && (m = User.Match(x)).Success) g.Users.Add(m.Groups[1].Value);
+              if (x.IndexOf("Loading ", StringComparison.Ordinal) >= 0 && (m = OldList.Match(x)).Success) foreach (Match k in OldItem.Matches(m.Groups[1].Value)) g.Loaded[k.Groups[1].Value] = k.Groups[2].Value;
+              if (x.IndexOf("mod file ", StringComparison.Ordinal) >= 0 && (m = ModFile.Match(x)).Success) {
+                string file = m.Groups[1].Value; file = file.Substring(file.LastIndexOfAny(new[] { '\\', '/' }) + 1); g.Files.Add(file);
+                if (Regex.IsMatch(x, "mods ?folder", RegexOptions.IgnoreCase)) g.FolderFiles.Add(file);
+              }
+              if ((m = pack.Match(x)).Success) { string key = m.Value.Replace('.', '/'); if (!g.Packages.ContainsKey(key)) g.Packages[key] = x; }
+            }
+          }
+        } catch (Exception e) { g.Error = e.Message; }
+      });
+      return res;
+    }
+
+    // ---- Recherche des dossiers Minecraft (noms de dossiers uniquement)
+    static readonly Regex Known = new Regex(@"minecraft|mojang|modrinth|rinth|theseus|prism|multimc|polymc|curse|atlauncher|gdlauncher|lunar|badlion|feather|labymod|tlauncher|sklauncher|technic|ftb|salwyrr|norisk|hmcl|paladium|cosmic|essential|fabric|forge|quilt|launcher|client$|modpack", RegexOptions.Compiled | RegexOptions.IgnoreCase);
+    static readonly HashSet<string> Skip = new HashSet<string>(new[] { "assets", "libraries", "saves", "natives", "screenshots", "shaderpacks", "resourcepacks", "cache", "caches", "code cache", "gpucache", "cacheddata", "jre", "jdk", "runtime", "java", "node_modules", ".git", "backups", "crash-reports", "logs", "config", "kubejs", "defaultconfigs", "schematics", "datapacks", "temp", "tmp",
+      "windows", "program files", "program files (x86)", "programdata", "users", "$recycle.bin", "system volume information", "recovery", "steamapps", "steamlibrary" }, StringComparer.OrdinalIgnoreCase);
+
+    public static bool IsModDir(string p) {
+      string n = Path.GetFileName(p).ToLowerInvariant();
+      return n == "mods" || n == "user-mods" || n == "coremods" || n == "fabricmods" || (n.StartsWith("addons") && p.IndexOf("labymod", StringComparison.OrdinalIgnoreCase) >= 0);
+    }
+    static string[] Dirs(string p) { try { return Directory.GetDirectories(p); } catch { return new string[0]; } }
+
+    static bool Test(string p, string[] sub, bool strict) {
+      bool mods = false, other = false, versions = false;
+      foreach (var d in sub) {
+        string n = Path.GetFileName(d).ToLowerInvariant();
+        if (IsModDir(d)) mods = true;
+        else if (n == "versions") { versions = true; other = true; }
+        else if (n == "config" || n == "saves" || n == "logs" || n == "resourcepacks" || n == "libraries") other = true;
+      }
+      if (strict) return mods && other;
+      return mods || File.Exists(Path.Combine(p, "logs\\latest.log")) || Directory.Exists(Path.Combine(p, "logs\\game")) || (versions && (File.Exists(Path.Combine(p, "options.txt")) || File.Exists(Path.Combine(p, "launcher_profiles.json"))));
+    }
+
+    static void Walk(string p, int depth, List<string> found, HashSet<string> seen, Stopwatch t, int max) {
+      if (!seen.Add(p) || t.ElapsedMilliseconds > max) return;
+      var sub = Dirs(p);
+      if (Test(p, sub, false)) found.Add(p);
+      if (depth > 0) foreach (var d in sub) if (!Skip.Contains(Path.GetFileName(d)) && !IsModDir(d)) Walk(d, depth - 1, found, seen, t, max);
+    }
+
+    static void Loose(string p, int depth, List<string> found, HashSet<string> seen, Stopwatch t, int max) {
+      if (t.ElapsedMilliseconds > max) return;
+      foreach (var d in Dirs(p)) {
+        string n = Path.GetFileName(d); if (Skip.Contains(n)) continue;
+        if (Known.IsMatch(n)) { Walk(d, 7, found, seen, t, max); continue; }
+        if (Test(d, Dirs(d), true)) { Walk(d, 5, found, seen, t, max); continue; }
+        if (depth > 1) Loose(d, depth - 1, found, seen, t, max);
+      }
+    }
+
+    public static bool TimedOut;
+    // direct : dossiers à parcourir en entier ; large : dossiers où chercher un launcher par son nom ou son contenu
+    public static string[] FindGames(string[] direct, string[] large, int[] largeDepth, int maxMs) {
+      var t = Stopwatch.StartNew(); var all = new List<string>[direct.Length + large.Length];
+      Parallel.For(0, all.Length, Par(), i => {
+        var f = new List<string>(); all[i] = f; var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        if (i < direct.Length) Walk(direct[i], 7, f, seen, t, maxMs); else Loose(large[i - direct.Length], largeDepth[i - direct.Length], f, seen, t, maxMs);
+      });
+      TimedOut = t.ElapsedMilliseconds > maxMs;
+      var res = new List<string>(); var done = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+      foreach (var f in all) foreach (var p in f) if (done.Add(p)) res.Add(p);
+      return res.ToArray();
+    }
+  }
 }
+'@
 
 # ---------------------------------------------------------------- Recherche des installations
 
@@ -187,10 +330,15 @@ function Get-JavaGames {
     try { $procs = Get-CimInstance Win32_Process -Filter "Name='javaw.exe' OR Name='java.exe'" } catch { Add-ReadError 'Processus Java' $_; return }
     foreach ($p in $procs) {
         $cl = "$($p.CommandLine)"
-        if ($cl -notmatch 'minecraft|gameDir|fabricmc|cpw\.mods|prismlauncher|multimc|lunar|badlion|feather') { continue }
+        if ($cl -notmatch 'minecraft|gameDir|fabricmc|cpw\.mods|prismlauncher|multimc|lunar|badlion|feather|labymod|modrinth') { continue }
         # La ligne de commande contient le jeton de connexion : on n'en extrait que ces champs précis.
         $g = [pscustomobject]@{ Id = $p.ProcessId; Started = $p.CreationDate; GameDir = ''; Version = ''; User = ''; Agents = @(); AddMods = '' }
         if ($cl -match '--gameDir\s+("([^"]+)"|(\S+))') { $g.GameDir = "$($Matches[2])$($Matches[3])" }
+        elseif ($cl -match '-Djava\.library\.path=([^";]+?)[\\/]natives') {
+            # Prism et MultiMC ne donnent pas le dossier du jeu : on le retrouve à côté du dossier "natives".
+            foreach ($sub in '.minecraft', 'minecraft') { $d = "$($Matches[1])\$sub"; if (-not $g.GameDir -and (Test-Path -LiteralPath $d)) { $g.GameDir = $d } }
+        }
+        if ($g.GameDir) { $g.GameDir = $g.GameDir.Replace('/', '\').TrimEnd('\') }
         if ($cl -match '--version\s+("([^"]+)"|(\S+))') { $g.Version = "$($Matches[2])$($Matches[3])" }
         if ($cl -match '--username\s+"?(\w{2,16})') { $g.User = $Matches[1] }
         $g.Agents = @([regex]::Matches($cl, '-javaagent:("[^"]+"|[^\s"]+)') | ForEach-Object { Split-Path ($_.Groups[1].Value.Trim('"') -replace '=[^\\/]*$', '') -Leaf })
@@ -200,89 +348,117 @@ function Get-JavaGames {
     return $list
 }
 
+function Get-GameLabel([string]$Path) {
+    $launchers = [ordered]@{
+        'ModrinthApp|theseus' = 'Modrinth'; 'curseforge' = 'CurseForge'; 'PrismLauncher' = 'Prism'; 'PolyMC' = 'PolyMC'; 'MultiMC' = 'MultiMC'; 'ATLauncher' = 'ATLauncher'
+        'gdlauncher' = 'GDLauncher'; 'ftb' = 'FTB'; 'technic' = 'Technic'; 'tlauncher' = 'TLauncher'; 'lunarclient' = 'Lunar'; 'feather' = 'Feather'; 'labymod' = 'LabyMod'
+        'badlion' = 'Badlion'; 'salwyrr' = 'Salwyrr'; 'norisk' = 'NoRisk'; 'hmcl' = 'HMCL'; 'sklauncher' = 'SKLauncher'; 'paladium' = 'Paladium'; '\\\.minecraft\\versions\\' = 'Minecraft (version isolée)'
+    }
+    if ($Path -ieq (Join-Path $env:APPDATA '.minecraft')) { return 'Minecraft (dossier principal)' }
+    $leaf = Split-Path $Path -Leaf
+    if ($leaf -in '.minecraft', 'minecraft', 'instance', 'game') { $leaf = "$(Split-Path (Split-Path $Path -Parent) -Leaf)\$leaf" }
+    foreach ($k in $launchers.Keys) { if ($Path -match $k) { return "$($launchers[$k]) : $leaf" } }
+    return "Autre : $leaf"
+}
+
 function Get-Instances($Games) {
-    $found = [ordered]@{}
-    $add = {
-        param($Path, $Label)
-        if (-not $Path) { return }
-        try { $full = [IO.Path]::GetFullPath($Path).TrimEnd('\') } catch { return }
-        if (-not (Test-Path -LiteralPath $full -PathType Container)) { return }
-        $key = $full.ToLower()
-        if ($found.Contains($key)) { return }
-        # Les noms servent d'identifiant plus loin : ils doivent être uniques.
-        $unique = $Label; $k = 2
-        while (@($found.Values | ForEach-Object Label) -contains $unique) { $unique = "$Label #$k"; $k++ }
-        $found[$key] = [pscustomobject]@{ Path = $full; Label = $unique }
-    }
-    foreach ($g in $Games) {
-        if (-not $g.GameDir) { continue }
-        $leaf = Split-Path $g.GameDir -Leaf
-        if ($leaf -in '.minecraft', 'minecraft') { $leaf = "$(Split-Path (Split-Path $g.GameDir -Parent) -Leaf)\$leaf" }
-        & $add $g.GameDir "Jeu en cours : $leaf"
-    }
-    & $add $GameDir 'Dossier indiqué'
+    $direct = New-Object Collections.Generic.List[string]
+    foreach ($g in $Games) { if ($g.GameDir) { $direct.Add($g.GameDir) } }
+    if ($GameDir) { $direct.Add($GameDir) }
     $mc = Join-Path $env:APPDATA '.minecraft'
-    & $add $mc 'Launcher officiel'
-    $profiles = Join-Path $mc 'launcher_profiles.json'
-    if (Test-Path -LiteralPath $profiles) {
+    $direct.Add($mc)
+    $store = Join-Path $env:LOCALAPPDATA 'Packages\Microsoft.4297127D64EC6_8wekyb3d8bbwe\LocalCache'
+    $direct.Add($store)
+    foreach ($profiles in (Join-Path $mc 'launcher_profiles.json'), (Join-Path $mc 'launcher_profiles_microsoft_store.json')) {
+        if (-not (Test-Path -LiteralPath $profiles)) { continue }
         try {
             $pj = [IO.File]::ReadAllText($profiles) | ConvertFrom-Json
             foreach ($p in $pj.profiles.PSObject.Properties.Value) {
-                if ($p.gameDir) { & $add $p.gameDir "Profil $($p.name)" }
+                if ($p.gameDir) { $direct.Add($p.gameDir) }
                 if ("$($p.javaArgs)" -match '-javaagent|fabric\.addMods') { Add-Finding 2 'Lancement' "Profil avec arguments Java inhabituels : $($p.name)" $p.javaArgs }
             }
         } catch { Add-ReadError $profiles $_ }
     }
-    $roots = @(
-        @("$env:APPDATA\PrismLauncher\instances", 'Prism'), @("$env:APPDATA\PolyMC\instances", 'PolyMC'), @("$env:APPDATA\MultiMC\instances", 'MultiMC'),
-        @("$env:APPDATA\ATLauncher\instances", 'ATLauncher'), @("$env:USERPROFILE\curseforge\minecraft\Instances", 'CurseForge'),
-        @("$env:APPDATA\ModrinthApp\profiles", 'Modrinth'), @("$env:APPDATA\com.modrinth.theseus\profiles", 'Modrinth'),
-        @("$env:APPDATA\gdlauncher_next\instances", 'GDLauncher'), @("$env:APPDATA\gdlauncher_carbon\data\instances", 'GDLauncher')
-    )
-    foreach ($root in $roots) {
-        if (-not (Test-Path -LiteralPath $root[0])) { continue }
-        foreach ($d in Get-ChildItem -LiteralPath $root[0] -Directory -Force -ErrorAction SilentlyContinue) {
-            $dir = $d.FullName
-            foreach ($sub in '.minecraft', 'minecraft', 'instance') { if (Test-Path -LiteralPath (Join-Path $dir $sub)) { $dir = Join-Path $dir $sub; break } }
-            if ((Test-Path -LiteralPath (Join-Path $dir 'mods')) -or (Test-Path -LiteralPath (Join-Path $dir 'logs'))) { & $add $dir "$($root[1]) : $($d.Name)" }
+
+    $large = [ordered]@{}
+    foreach ($d in $env:APPDATA, $env:LOCALAPPDATA, $env:USERPROFILE) { if ($d) { $large[$d] = 1 } }
+    foreach ($d in 'Documents', 'Desktop', 'Downloads', 'Games', 'OneDrive\Documents', 'OneDrive\Desktop', 'OneDrive\Bureau') { $large[(Join-Path $env:USERPROFILE $d)] = 3 }
+    foreach ($d in [Environment]::GetFolderPath('Desktop'), [Environment]::GetFolderPath('MyDocuments')) { if ($d) { $large[$d] = 3 } }
+    foreach ($d in $env:ProgramFiles, ${env:ProgramFiles(x86)}, $env:ProgramData) { if ($d) { $large[$d] = 1 } }
+    foreach ($d in [IO.DriveInfo]::GetDrives()) { if ($d.IsReady -and $d.DriveType -in 'Fixed', 'Removable') { $large[$d.Name] = 3 } }
+    $roots = @($large.Keys | Where-Object { Test-Path -LiteralPath $_ })
+    $depths = [int[]]@($roots | ForEach-Object { $large[$_] })
+    $found = @([McVerif.Engine]::FindGames([string[]]@($direct), [string[]]$roots, $depths, 12000))
+    if ([McVerif.Engine]::TimedOut) { [void]$ReadErrors.Add('Recherche des dossiers Minecraft arrêtée après 12 s : des installations ont pu être manquées.') }
+
+    # Dossier d'instances personnalisé de Prism / MultiMC / PolyMC (seule cette ligne du fichier est lue).
+    $extra = @()
+    foreach ($f in @($found | ForEach-Object { $_ -replace '\\instances\\.*$', '' }) + "$env:APPDATA\PrismLauncher", "$env:APPDATA\PolyMC", "$env:APPDATA\MultiMC" | Select-Object -Unique) {
+        foreach ($cfg in 'prismlauncher.cfg', 'polymc.cfg', 'multimc.cfg') {
+            $file = Join-Path $f $cfg
+            if (-not (Test-Path -LiteralPath $file)) { continue }
+            $line = Get-Content -LiteralPath $file | Where-Object { $_ -like 'InstanceDir=*' } | Select-Object -First 1
+            if ($line) { $dir = $line.Substring(12).Trim('"').Replace('/', '\'); if ([IO.Path]::IsPathRooted($dir) -and (Test-Path -LiteralPath $dir)) { $extra += $dir } }
         }
     }
-    & $add "$env:APPDATA\.tlauncher\legacy\Minecraft\game" 'TLauncher'
-    foreach ($base in @("$env:USERPROFILE\.lunarclient", 'Lunar'), @("$env:APPDATA\.feather", 'Feather')) {
-        if (Test-Path -LiteralPath $base[0]) {
-            Get-ChildItem -LiteralPath $base[0] -Directory -Recurse -Depth 5 -Force -ErrorAction SilentlyContinue | Where-Object { $_.Name -eq 'mods' } |
-                ForEach-Object { & $add $_.Parent.FullName $base[1] }
-        }
+    if ($extra.Count) { $found += @([McVerif.Engine]::FindGames([string[]]$extra, [string[]]@(), [int[]]@(), 5000)) }
+
+    $running = @($Games | ForEach-Object { "$($_.GameDir)".ToLower() })
+    $seen = @{}; $labels = @{}; $out = @()
+    foreach ($p in $found) {
+        $full = [IO.Path]::GetFullPath($p).TrimEnd('\')
+        if ($seen[$full.ToLower()]) { continue }
+        $seen[$full.ToLower()] = $true
+        $label = Get-GameLabel $full
+        if ($running -contains $full.ToLower()) { $label += ' (en cours)' }
+        # Les noms servent d'identifiant plus loin : ils doivent être uniques.
+        $base = $label; $k = 2; while ($labels[$label]) { $label = "$base #$k"; $k++ }
+        $labels[$label] = $true
+        $out += [pscustomobject]@{ Path = $full; Label = $label }
     }
-    return @($found.Values)
+    return $out
 }
 
 # ---------------------------------------------------------------- Analyse des mods
 
-function Get-ModList($Instance, $Extra) {
-    $files = @()
-    $modsDir = Join-Path $Instance.Path 'mods'
-    if (Test-Path -LiteralPath $modsDir) { $files += @(Get-ChildItem -LiteralPath $modsDir -File -Recurse -Force -ErrorAction SilentlyContinue) }
-    foreach ($x in $Extra) { if (Test-Path -LiteralPath $x -PathType Leaf) { $files += Get-Item -LiteralPath $x -Force } }
-    $out = @()
-    foreach ($f in $files) {
-        try {
-            $fs = Open-Shared $f.FullName
-            try {
-                # Un mod renommé en .txt ou .dll reste une archive : on regarde le contenu, pas l'extension.
-                $isZip = ($fs.ReadByte() -eq 0x50) -and ($fs.ReadByte() -eq 0x4B)
-                if (-not $isZip) { if ($f.Extension -eq '.jar') { Add-Finding 1 'Mod' "Fichier .jar illisible : $($f.Name)" 'Le fichier n''est pas une archive valide.' }; continue }
-                $sha = Get-Sha1 $fs
-            } finally { $fs.Dispose() }
-            $out += [pscustomobject]@{
-                File = $f.Name; Path = $f.FullName; Instance = $Instance.Label; Size = $f.Length; Modified = $f.LastWriteTime; Created = $f.CreationTime
-                Sha1 = $sha; Disabled = ($f.Name -match '\.disabled$'); Odd = ($f.Extension -notin '.jar', '.disabled', '.litemod', '.zip')
-                Hidden = [bool]($f.Attributes -band [IO.FileAttributes]::Hidden); From = (Get-DownloadHost $f.FullName)
-                Modrinth = ''; Info = $null; Level = 0; Status = ''; Why = @()
+function Get-AllMods($Instances, $Games) {
+    $files = New-Object Collections.ArrayList; $owner = New-Object Collections.ArrayList
+    foreach ($i in $Instances) {
+        foreach ($d in [IO.Directory]::GetDirectories($i.Path)) {
+            if (-not [McVerif.Engine]::IsModDir($d)) { continue }
+            foreach ($f in Get-ChildItem -LiteralPath $d -File -Recurse -Force -ErrorAction SilentlyContinue) { [void]$files.Add($f); [void]$owner.Add($i.Label) }
+        }
+        foreach ($g in $Games) {
+            if (-not $g.AddMods -or $g.GameDir -ine $i.Path) { continue }
+            foreach ($x in $g.AddMods -split ';') {
+                if ($x -and (Test-Path -LiteralPath $x)) { foreach ($f in Get-ChildItem -LiteralPath $x -File -Force) { [void]$files.Add($f); [void]$owner.Add($i.Label) } }
             }
-        } catch { Add-ReadError $f.FullName $_ }
+        }
     }
-    return $out
+    $out = New-Object Collections.ArrayList
+    if (-not $files.Count) { return , $out }
+    $info = [McVerif.Engine]::Hash([string[]]@($files | ForEach-Object FullName))
+    for ($n = 0; $n -lt $files.Count; $n++) {
+        $f = $files[$n]; $j = $info[$n]
+        if ($j.Error) { [void]$ReadErrors.Add((Protect-Line "$($f.FullName) : $($j.Error)")); Add-Finding 1 'Mod' "Mod illisible : $($f.Name) [$($owner[$n])]" $j.Error; continue }
+        # Un mod renommé en .txt ou .dll reste une archive : on regarde le contenu, pas l'extension.
+        if (-not $j.IsZip) { if ($f.Extension -eq '.jar') { Add-Finding 1 'Mod' "Fichier .jar illisible : $($f.Name)" 'Le fichier n''est pas une archive valide.' }; continue }
+        [void]$out.Add([pscustomobject]@{
+            File = $f.Name; Path = $f.FullName; Instance = $owner[$n]; Size = $f.Length; Modified = $f.LastWriteTime
+            Sha1 = $j.Sha1; Disabled = ($f.Name -match '\.disabled$'); Odd = ($f.Extension -notin '.jar', '.disabled', '.litemod', '.zip')
+            Hidden = [bool]($f.Attributes -band [IO.FileAttributes]::Hidden); From = ''; Modrinth = ''; Info = $j; Level = 0; Status = ''; Why = @()
+        })
+    }
+    return , $out
+}
+
+function Read-AllMods($Mods) {
+    # Un même fichier présent dans plusieurs installations n'est analysé qu'une fois.
+    $unique = @{}
+    foreach ($m in $Mods) { if ($unique.ContainsKey($m.Sha1)) { $m.Info = $unique[$m.Sha1] } else { $unique[$m.Sha1] = $m.Info } }
+    if (-not $unique.Count) { return }
+    $keys = [string[]]@($PackageMap.Keys)
+    [McVerif.Engine]::Scan([McVerif.Jar[]]@($unique.Values), [string[]]@($Sig.strings | ForEach-Object label), [string[]]@($Sig.strings | ForEach-Object regex), $keys, [string[]]@($keys | ForEach-Object { $PackageMap[$_] }))
 }
 
 # Demande à Modrinth quels fichiers sont des versions officielles (seules les empreintes SHA-1 sont envoyées).
@@ -292,18 +468,18 @@ function Set-ModrinthStatus($Mods) {
     $headers = @{ 'User-Agent' = 'minecraft-mod-check/1.0' }
     try {
         $projects = @{}
-        for ($i = 0; $i -lt $hashes.Count; $i += 200) {
-            $part = @($hashes[$i..([Math]::Min($i + 199, $hashes.Count - 1))])
+        for ($i = 0; $i -lt $hashes.Count; $i += 500) {
+            $part = @($hashes[$i..([Math]::Min($i + 499, $hashes.Count - 1))])
             $body = @{ hashes = $part; algorithm = 'sha1' } | ConvertTo-Json
-            $res = Invoke-RestMethod 'https://api.modrinth.com/v2/version_files' -Method Post -Body $body -ContentType 'application/json' -Headers $headers -TimeoutSec 30
+            $res = Invoke-RestMethod 'https://api.modrinth.com/v2/version_files' -Method Post -Body $body -ContentType 'application/json' -Headers $headers -TimeoutSec 15
             foreach ($h in $part) { $v = $res.$h; if ($v) { $projects[$h] = $v.project_id } }
         }
         $titles = @{}
         $ids = @($projects.Values | Select-Object -Unique)
-        for ($i = 0; $i -lt $ids.Count; $i += 80) {
-            $part = @($ids[$i..([Math]::Min($i + 79, $ids.Count - 1))])
+        for ($i = 0; $i -lt $ids.Count; $i += 150) {
+            $part = @($ids[$i..([Math]::Min($i + 149, $ids.Count - 1))])
             $q = [Uri]::EscapeDataString('["' + ($part -join '","') + '"]')
-            $res = Invoke-RestMethod "https://api.modrinth.com/v2/projects?ids=$q" -Headers $headers -TimeoutSec 30
+            $res = Invoke-RestMethod "https://api.modrinth.com/v2/projects?ids=$q" -Headers $headers -TimeoutSec 15
             foreach ($p in $res) { $titles[$p.id] = $p.title }
         }
         foreach ($m in $Mods) { if ($projects.ContainsKey($m.Sha1)) { $t = $titles[$projects[$m.Sha1]]; $m.Modrinth = if ($t) { $t } else { 'oui' } } }
@@ -312,120 +488,82 @@ function Set-ModrinthStatus($Mods) {
 }
 
 function Set-ModVerdict($Mod, [bool]$ModrinthOk) {
-    $fs = Open-Shared $Mod.Path
-    try { $Mod.Info = Read-ModArchive $fs 0 (-not $Mod.Modrinth) } finally { $fs.Dispose() }
     $i = $Mod.Info
     $cheats = @($i.Cheats)
-    if (-not $Mod.Modrinth) { $c = Find-CheatByName $Mod.File; if ($c -and $cheats -notcontains $c.name) { $cheats += $c.name } }
+    foreach ($id in @($i.Id) + @($i.Nested)) { $c = Find-CheatById $id; if ($c) { $cheats += $c.name } }
+    $texts = @($i.Names); if (-not $Mod.Modrinth) { $texts += $Mod.File }
+    foreach ($t in $texts) { $c = Find-CheatByName $t; if ($c) { $cheats += $c.name } }
+    $cheats = @($cheats | Select-Object -Unique)
     $words = @($i.Words)
-    if ($cheats.Count) {
-        $Mod.Level = 3; $Mod.Why += "Cheat connu : $($cheats -join ', ')"
-    }
+    if ($cheats.Count) { $Mod.Level = 3; $Mod.Why += "Cheat connu : $($cheats -join ', ')" }
     if ($words.Count) {
         $lvl = if ($words.Count -ge $Sig.stringThresholds.cheat) { 3 } elseif ($words.Count -ge $Sig.stringThresholds.suspect) { 2 } else { 1 }
-        $Mod.Level = [Math]::Max($Mod.Level, $lvl); $Mod.Why += "Fonctions de triche dans le code : $($words -join ', ')"
+        # Un mod officiel peut citer ces mots pour de bonnes raisons (compatibilité, options) : à vérifier, sans plus.
+        if ($Mod.Modrinth) { $lvl = if ($words.Count -ge $Sig.stringThresholds.suspect) { 1 } else { 0 } }
+        if ($lvl) { $Mod.Level = [Math]::Max($Mod.Level, $lvl); $Mod.Why += "Fonctions de triche dans le code : $($words -join ', ')" }
     }
     foreach ($r in $Sig.restricted) { if (@($r.ids) -contains $i.Id -or ($r.names -and "$($i.Name) $($Mod.Modrinth) $($Mod.File)" -match $r.names)) { $Mod.Level = [Math]::Max($Mod.Level, 1); $Mod.Why += "Selon ton règlement : $($r.label)" } }
     if (-not $Mod.Modrinth) {
+        $Mod.From = Get-DownloadHost $Mod.Path
         if ($i.Classes -ge 15 -and ($i.ShortClasses / $i.Classes) -ge 0.6) { $Mod.Level = [Math]::Max($Mod.Level, 1); $Mod.Why += 'Code obfusqué (noms de classes masqués)' }
         if ($ModrinthOk -and @($Sig.popularIds) -contains $i.Id) { $Mod.Level = [Math]::Max($Mod.Level, 1); $Mod.Why += "Se présente comme '$($i.Id)' mais ce fichier n'est pas une version officielle Modrinth" }
+        if ($i.Error) { $Mod.Level = [Math]::Max($Mod.Level, 1); $Mod.Why += "Archive illisible : $($i.Error)" }
+        elseif ($i.Partial) { $Mod.Why += 'Analyse partielle (fichier trop gros ou illisible en partie)' }
     }
     if ($Mod.Odd) { $Mod.Level = [Math]::Max($Mod.Level, 2); $Mod.Why += 'Mod caché sous une autre extension' }
     if ($Mod.Hidden) { $Mod.Level = [Math]::Max($Mod.Level, 2); $Mod.Why += 'Fichier masqué dans Windows' }
     if ($Mod.Disabled -and $Mod.Level -eq 3) { $Mod.Level = 2; $Mod.Why += 'Désactivé actuellement' }
-    if ($i.Partial -and -not $Mod.Modrinth) { $Mod.Why += 'Analyse partielle (fichier trop gros ou illisible en partie)' }
     $Mod.Status = if ($Mod.Level) { $LevelTags[$Mod.Level] } elseif ($Mod.Modrinth) { 'OFFICIEL' } else { 'INCONNU' }
     if ($Mod.Level) { Add-Finding $Mod.Level 'Mod' "$($Mod.File) [$($Mod.Instance)]" ($Mod.Why -join ' | ') }
 }
 
 # ---------------------------------------------------------------- Logs
 
-function Read-LogText($File) {
-    $max = 30MB
-    $fs = Open-Shared $File.FullName
-    $src = $fs
-    try {
-        if ($File.Extension -eq '.gz') { $src = New-Object IO.Compression.GZipStream($fs, [IO.Compression.CompressionMode]::Decompress) }
-        $reader = New-Object IO.StreamReader($src, [Text.Encoding]::UTF8)
-        $buf = New-Object char[] $max
-        $len = $reader.ReadBlock($buf, 0, $max)
-        if ($len -eq $max) { [void]$ReadErrors.Add((Protect-Text "$($File.Name) : seuls les 30 premiers Mo ont été lus")) }
-        return New-Object string($buf, 0, $len)
-    } finally { $src.Dispose(); $fs.Dispose() }
-}
-
-function Read-InstanceLogs($Instance, $InstalledIds, $InstalledFiles) {
+function Get-LogFiles($Instance) {
     $since = (Get-Date).AddDays(-[int]$Cfg.logDays)
-    $files = @()
     $logDir = Join-Path $Instance.Path 'logs'
     if (Test-Path -LiteralPath $logDir) {
-        $files += @(Get-ChildItem -LiteralPath $logDir -File -Force -ErrorAction SilentlyContinue | Where-Object { $_.Name -in 'latest.log', 'debug.log' -or ($_.Name -match '\.log(\.gz)?$' -and $_.LastWriteTime -ge $since) })
+        Get-ChildItem -LiteralPath $logDir -File -Recurse -Depth 2 -Force -ErrorAction SilentlyContinue | Where-Object { $_.Name -in 'latest.log', 'debug.log' -or ($_.Name -match '\.log(\.gz)?$' -and $_.LastWriteTime -ge $since) }
     }
     $crash = Join-Path $Instance.Path 'crash-reports'
-    if (Test-Path -LiteralPath $crash) { $files += @(Get-ChildItem -LiteralPath $crash -File -Filter *.txt -ErrorAction SilentlyContinue | Where-Object { $_.LastWriteTime -ge $since }) }
-    $s = [pscustomobject]@{ Instance = $Instance.Label; Files = 0; Users = New-Object Collections.Generic.HashSet[string]; LastSession = $null; Removed = [ordered]@{}; Traces = New-Object Collections.ArrayList; Loaded = 0 }
+    if (Test-Path -LiteralPath $crash) { Get-ChildItem -LiteralPath $crash -File -Filter *.txt -ErrorAction SilentlyContinue | Where-Object { $_.LastWriteTime -ge $since } }
+}
 
-    foreach ($f in ($files | Sort-Object LastWriteTime -Descending)) {
-        try { $text = Read-LogText $f } catch { Add-ReadError $f.FullName $_; continue }
+function Get-LogSummary($Instance, $Files, $Parsed, $InstalledIds, $InstalledFiles) {
+    $s = [pscustomobject]@{ Instance = $Instance.Label; Files = 0; Users = New-Object Collections.Generic.HashSet[string]; LastSession = $null; Removed = [ordered]@{}; Traces = New-Object Collections.ArrayList; Loaded = 0 }
+    foreach ($f in ($Files | Sort-Object LastWriteTime -Descending)) {
+        $g = $Parsed[$f.FullName]
+        if ($g.Error) { [void]$ReadErrors.Add((Protect-Line "$($f.FullName) : $($g.Error)")); continue }
+        if ($g.Truncated) { [void]$ReadErrors.Add((Protect-Text "$($f.Name) : seuls les 80 premiers Mo ont été lus")) }
         $s.Files++
         $current = $f.Name -in 'latest.log', 'debug.log'
-        if ($f.Name -eq 'latest.log') { $s.LastSession = $f.LastWriteTime }
-        $recent = $current -and $f.LastWriteTime -ge (Get-Date).AddDays(-7)
+        $level = if ($current -and $f.LastWriteTime -ge (Get-Date).AddDays(-7)) { 3 } else { 2 }
         $when = $f.LastWriteTime.ToString('dd/MM/yyyy HH:mm')
+        $where = "$($Instance.Label), $($f.Name), $when"
+        if ($f.Name -eq 'latest.log') { $s.LastSession = $f.LastWriteTime; $s.Loaded = $g.Loaded.Count }
+        foreach ($u in $g.Users) { [void]$s.Users.Add($u) }
+        foreach ($t in $g.ChatTags) { [void]$s.Traces.Add("$when - $($f.Name) : message de [$t] dans le chat"); Add-Finding 2 'Log' "Message d'un cheat dans le chat : [$t]" $where }
 
-        foreach ($m in [regex]::Matches($text, 'Setting user: (\w{2,16})')) { [void]$s.Users.Add($m.Groups[1].Value) }
-
-        # Messages affichés par un cheat dans le chat. Le reste du chat n'est ni analysé ni transmis.
-        if ($ChatRegex) {
-            foreach ($m in $ChatRegex.Matches($text)) {
-                [void]$s.Traces.Add("$when - $($f.Name) : message de [$($m.Groups[1].Value)] dans le chat")
-                Add-Finding 2 'Log' "Message d'un cheat dans le chat : [$($m.Groups[1].Value)]" "$($Instance.Label), $($f.Name), $when"
+        foreach ($set in $g.Loaded, $g.Nested) {
+            foreach ($id in $set.Keys) {
+                $c = Find-CheatById $id
+                if ($c) { [void]$s.Traces.Add("$when - $($f.Name) : $($c.name) chargé ($id $($set[$id]))"); Add-Finding $level 'Log' "$($c.name) a été chargé dans le jeu" $where }
             }
         }
-        $text = [regex]::Replace($text, '(?m)^.*\[CHAT\].*$', '')
-
-        # Mods chargés pendant cette session
-        $ids = @{}
-        foreach ($m in [regex]::Matches($text, '(?m)^\t- ([a-z][a-z0-9_-]+) (\S+)\r?$')) { $ids[$m.Groups[1].Value] = $m.Groups[2].Value }
-        if (-not $ids.Count) {
-            foreach ($m in [regex]::Matches($text, 'Loading \d+ mods?: ([^\r\n]+)')) {
-                foreach ($part in $m.Groups[1].Value -split ',\s*') { if ($part -match '^([a-z][a-z0-9_-]+)@(\S+)') { $ids[$Matches[1]] = $Matches[2] } }
-            }
-        }
-        if ($f.Name -eq 'latest.log') { $s.Loaded = $ids.Count }
-        foreach ($id in $ids.Keys) {
-            $c = Find-CheatById $id
-            if ($c) {
-                [void]$s.Traces.Add("$when - $($f.Name) : $($c.name) chargé ($id $($ids[$id]))")
-                Add-Finding $(if ($recent) { 3 } else { 2 }) 'Log' "$($c.name) a été chargé dans le jeu" "$($Instance.Label), $($f.Name), $when"
-            }
-            if ($id -notin 'minecraft', 'java', 'fabricloader', 'quilt_loader', 'mixinextras' -and $id -notlike 'fabric-*' -and -not $InstalledIds.Contains($id)) {
-                if (-not $s.Removed.Contains($id)) { $s.Removed[$id] = $when }
-                if ($current) { Add-Finding 1 'Log' "Mod retiré depuis la dernière session : $id" "$($Instance.Label), chargé le $when, absent du dossier mods maintenant" }
-            }
-        }
-        foreach ($m in [regex]::Matches($text, 'Found (?:valid )?mod file "?([^"\r\n]+?\.jar)"?[^\r\n]*')) {
-            $jar = Split-Path $m.Groups[1].Value -Leaf
+        foreach ($jar in $g.Files) {
             $c = Find-CheatByName $jar
-            if ($c) {
-                [void]$s.Traces.Add("$when - $($f.Name) : $jar chargé")
-                Add-Finding $(if ($recent) { 3 } else { 2 }) 'Log' "$($c.name) a été chargé dans le jeu" "$($Instance.Label), $($f.Name), $when"
-            }
-            if ($m.Value -match 'mods ?folder' -and -not $InstalledFiles.Contains($jar)) {
-                if (-not $s.Removed.Contains($jar)) { $s.Removed[$jar] = $when }
-                if ($current) { Add-Finding 1 'Log' "Mod retiré depuis la dernière session : $jar" "$($Instance.Label), chargé le $when, absent du dossier mods maintenant" }
-            }
+            if ($c) { [void]$s.Traces.Add("$when - $($f.Name) : $(Protect-Text $jar) chargé"); Add-Finding $level 'Log' "$($c.name) a été chargé dans le jeu" $where }
+        }
+        $gone = @($g.Loaded.Keys | Where-Object { $_ -notin 'minecraft', 'java', 'fabricloader', 'quilt_loader', 'mixinextras' -and $_ -notlike 'fabric-*' -and -not $InstalledIds.Contains($_) }) + @($g.FolderFiles | Where-Object { -not $InstalledFiles.Contains($_) })
+        foreach ($x in $gone) {
+            if (-not $s.Removed.Contains($x)) { $s.Removed[$x] = $when }
+            if ($current) { Add-Finding 1 'Log' "Mod retiré depuis la dernière session : $x" "$($Instance.Label), chargé le $when, absent du dossier mods maintenant" }
         }
         # Code d'un cheat mentionné par le jeu (erreurs, mixins...)
-        foreach ($p in $PackageMap.Keys) {
-            $at = -1
-            foreach ($form in $p, $p.Replace('/', '.')) { if ($at -lt 0) { $at = $text.IndexOf($form, [StringComparison]::OrdinalIgnoreCase) } }
-            if ($at -ge 0) {
-                $from = $text.LastIndexOf("`n", $at) + 1; $to = $text.IndexOf("`n", $at); if ($to -lt 0) { $to = $text.Length }
-                $line = Protect-Line $text.Substring($from, $to - $from) 160
-                [void]$s.Traces.Add("$when - $($f.Name) : $line")
-                Add-Finding 2 'Log' "Code de $($PackageMap[$p]) mentionné dans les logs" "$($Instance.Label), $($f.Name), $when : $line"
-            }
+        foreach ($p in $g.Packages.Keys) {
+            $line = Protect-Line $g.Packages[$p] 160
+            [void]$s.Traces.Add("$when - $($f.Name) : $line")
+            Add-Finding 2 'Log' "Code de $($PackageMap[$p]) mentionné dans les logs" "$where : $line"
         }
     }
     return $s
@@ -453,7 +591,7 @@ function Test-ResourcePacks($Instance) {
     $active = ''
     $opt = Join-Path $Instance.Path 'options.txt'
     if (Test-Path -LiteralPath $opt) { $active = "$(Get-Content -LiteralPath $opt -Encoding UTF8 | Where-Object { $_ -like 'resourcePacks:*' })" }
-    $rx = 'assets/minecraft/textures/blocks?/(stone|deepslate|netherrack|dirt|andesite|diorite|granite)\.png$'
+    $blocks = 'stone', 'deepslate', 'netherrack', 'dirt', 'andesite', 'diorite', 'granite'
     foreach ($p in Get-ChildItem -LiteralPath $dir -Force -ErrorAction SilentlyContinue) {
         if (-not $p.PSIsContainer -and $p.Extension -ne '.zip') { continue }
         $on = $active.Contains($p.Name)
@@ -462,14 +600,13 @@ function Test-ResourcePacks($Instance) {
         try {
             if ($p.PSIsContainer) {
                 foreach ($sub in 'block', 'blocks') {
-                    $tex = Join-Path $p.FullName "assets\minecraft\textures\$sub"
-                    if (Test-Path -LiteralPath $tex) { foreach ($t in Get-ChildItem -LiteralPath $tex -Filter *.png -File) { if ("assets/minecraft/textures/$sub/$($t.Name)" -match $rx -and (Test-TransparentPng ([IO.File]::ReadAllBytes($t.FullName)))) { $clear++ } } }
+                    foreach ($b in $blocks) { $t = Join-Path $p.FullName "assets\minecraft\textures\$sub\$b.png"; if ((Test-Path -LiteralPath $t) -and (Test-TransparentPng ([IO.File]::ReadAllBytes($t)))) { $clear++ } }
                 }
             } else {
                 $fs = Open-Shared $p.FullName
                 try {
                     $zip = New-Object IO.Compression.ZipArchive($fs)
-                    foreach ($e in $zip.Entries) { if ($e.FullName -match $rx -and (Test-TransparentPng (Read-EntryBytes $e))) { $clear++ } }
+                    foreach ($sub in 'block', 'blocks') { foreach ($b in $blocks) { $e = $zip.GetEntry("assets/minecraft/textures/$sub/$b.png"); if ($e -and (Test-TransparentPng (Read-EntryBytes $e))) { $clear++ } } }
                     $zip.Dispose()
                 } finally { $fs.Dispose() }
             }
@@ -505,15 +642,23 @@ function Test-GameFolders($Instance) {
             foreach ($lib in $j.libraries) { $c = Find-CheatByName "$($lib.name)"; if ($c) { Add-Finding 3 'Version' "$($c.name) chargé par la version $($v.Name)" "$($lib.name)" } }
             $want = $j.downloads.client.sha1
             if ($want -and -not $j.inheritsFrom -and (Test-Path -LiteralPath $jar)) {
-                $fs = Open-Shared $jar; try { $got = Get-Sha1 $fs } finally { $fs.Dispose() }
-                if ($got -ne $want) { Add-Finding 2 'Version' "Jeu modifié : versions\$($v.Name)" 'Le fichier .jar du jeu ne correspond pas à la version officielle.' }
+                [void]$VersionJars.Add([pscustomobject]@{ Name = $v.Name; Jar = $jar; Want = $want })
             }
         } catch { Add-ReadError $json $_ }
     }
     return $list
 }
 
-function Test-RunningGames($Games, $Mods, $Instances) {
+function Test-VersionJars {
+    if (-not $VersionJars.Count) { return }
+    $got = [McVerif.Engine]::Hash([string[]]@($VersionJars | ForEach-Object Jar))
+    for ($n = 0; $n -lt $got.Count; $n++) {
+        if ($got[$n].Error) { [void]$ReadErrors.Add((Protect-Line "$($got[$n].Path) : $($got[$n].Error)")) }
+        elseif ($got[$n].Sha1 -ne $VersionJars[$n].Want) { Add-Finding 2 'Version' "Jeu modifié : versions\$($VersionJars[$n].Name)" 'Le fichier .jar du jeu ne correspond pas à la version officielle.' }
+    }
+}
+
+function Test-RunningGames($Games) {
     foreach ($g in $Games) {
         $c = Find-CheatByName $g.Version
         if ($c) { Add-Finding 3 'Jeu en cours' "$($c.name) est lancé" $g.Version }
@@ -612,11 +757,12 @@ function Start-Check {
     }
     $script:Cfg = Get-SourceJson 'config.json'
     $script:Sig = Get-SourceJson 'signatures.json'
-    $script:WordsRegex = New-Object regex((@($Sig.strings | ForEach-Object regex) -join '|'), 'IgnoreCase, Compiled')
+    $script:AnyCheat = New-Object regex((@($Sig.cheats | ForEach-Object names | Where-Object { $_ }) -join '|'), 'IgnoreCase, Compiled')
+    $script:CheatIds = @{}; foreach ($c in $Sig.cheats) { foreach ($x in $c.ids) { $CheatIds[$x] = $c } }
     $script:PackageMap = @{}
     foreach ($c in $Sig.cheats) { foreach ($p in $c.packages) { $PackageMap[$p] = $c.name } }
     $tags = @($Sig.cheats | ForEach-Object { $_.chat } | Where-Object { $_ } | ForEach-Object { [regex]::Escape($_) })
-    $script:ChatRegex = New-Object regex(('\[CHAT\]\s*(?:\u00A7.)*\[(?:\u00A7.)*(' + ($tags -join '|') + ')(?:\u00A7.)*\]'), 'IgnoreCase')
+    $script:ChatPattern = '\[CHAT\]\s*(?:\u00A7.)*\[(?:\u00A7.)*(' + ($tags -join '|') + ')(?:\u00A7.)*\]'
 
     $dest = @($Webhook, $WebhookMods, $WebhookLogs | Where-Object { $_ } | ForEach-Object { ([Uri]$_).Host } | Select-Object -Unique) -join ', '
     Write-Host ''
@@ -624,7 +770,8 @@ function Start-Check {
     Write-Host "  Demandée par : $Staff   |   Code : $Code"
     Write-Host ''
     Write-Host '  Ce que le programme lit :' -ForegroundColor Yellow
-    Write-Host '   - tes dossiers Minecraft : mods, versions, packs de textures, configs de cheats'
+    Write-Host '   - les noms de dossiers de tes disques, pour trouver toutes tes installations Minecraft'
+    Write-Host '   - ces dossiers Minecraft : mods, versions, packs de textures, configs de cheats'
     Write-Host "   - tes logs Minecraft des $($Cfg.logDays) derniers jours (ton chat n'est pas transmis)"
     Write-Host '   - le jeu en cours : options de lancement et DLL chargées'
     if ($Cfg.extendedScan) { Write-Host '   - les noms de fichiers dans Téléchargements, Bureau et Corbeille, et les programmes ouverts :'; Write-Host '     seuls les noms de cheats connus et les mods supprimés depuis moins de 24 h sont notés' }
@@ -636,45 +783,48 @@ function Start-Check {
     Write-Host '  Jamais lus : mots de passe, comptes, navigateur, messages, photos, documents.'
     Write-Host '  Rien n''est modifié ni installé sur ton PC. Tu peux refuser : rien ne sera envoyé.'
     Write-Host ''
+    # Prépare le moteur pendant que le joueur lit. Rien n'est analysé avant son accord.
+    $prep = [PowerShell]::Create().AddScript({ param($code) if (-not ('McVerif.Engine' -as [type])) { Add-Type -TypeDefinition $code -ReferencedAssemblies System.Core, System.IO.Compression, System.Web.Extensions } }).AddArgument($EngineCode)
+    $wait = $prep.BeginInvoke()
     if ((Read-Host '  Tape OUI pour accepter, autre chose pour refuser').Trim() -ne 'OUI') { Write-Host '  Refusé. Rien n''a été lu ni envoyé.' -ForegroundColor Yellow; return }
 
     $timer = [Diagnostics.Stopwatch]::StartNew()
     Write-Host "`n  [1/5] Recherche des installations..."
+    [void]$prep.EndInvoke($wait)
+    if ($prep.Streams.Error.Count) { throw "le moteur d'analyse n'a pas pu démarrer : $($prep.Streams.Error[0])" }
+    $prep.Dispose()
     $games = @(Get-JavaGames)
     $instances = @(Get-Instances $games)
 
     Write-Host "  [2/5] Lecture des mods ($($instances.Count) installation(s))..."
-    $mods = @()
-    foreach ($i in $instances) {
-        $extra = @($games | Where-Object { $_.AddMods -and $_.GameDir -and $_.GameDir.TrimEnd('\') -eq $i.Path } | ForEach-Object { $_.AddMods -split ';' } | Where-Object { $_ })
-        $mods += @(Get-ModList $i $extra)
-    }
+    $mods = Get-AllMods $instances $games
     $modrinthOk = Set-ModrinthStatus $mods
-    $n = 0
-    foreach ($m in $mods) {
-        $n++; Write-Host "`r        $n / $($mods.Count)   " -NoNewline
-        try { Set-ModVerdict $m $modrinthOk } catch {
-            Add-ReadError $m.Path $_; $m.Level = 1; $m.Status = 'ILLISIBLE'; $m.Why += 'Impossible de lire ce fichier'
-            Add-Finding 1 'Mod' "Mod illisible : $($m.File) [$($m.Instance)]" $_.Exception.Message
-        }
-    }
-    if ($mods.Count) { Write-Host '' }
+    Read-AllMods $mods
+    foreach ($m in $mods) { Set-ModVerdict $m $modrinthOk }
 
-    Write-Host '  [3/5] Lecture des logs...'
+    Write-Host "  [3/5] Lecture des logs ($($mods.Count) mod(s) lus)..."
+    $logFiles = @{}; foreach ($i in $instances) { $logFiles[$i.Label] = @(Get-LogFiles $i) }
+    $allLogs = [string[]]@($logFiles.Values | ForEach-Object { $_ } | ForEach-Object FullName | Select-Object -Unique)
+    $parsed = @{}
+    if ($allLogs.Count) { foreach ($g in [McVerif.Engine]::ReadLogs($allLogs, $ChatPattern, [string[]]@($PackageMap.Keys))) { $parsed[$g.Path] = $g } }
     $logs = @()
     foreach ($i in $instances) {
+        if (-not $logFiles[$i.Label].Count) { continue }
         $ids = New-Object Collections.Generic.HashSet[string]; $names = New-Object Collections.Generic.HashSet[string]
-        foreach ($m in $mods | Where-Object { $_.Instance -eq $i.Label -and -not $_.Disabled }) {
+        foreach ($m in $mods) {
+            if ($m.Instance -ne $i.Label -or $m.Disabled) { continue }
             [void]$names.Add($m.File)
-            if ($m.Info) { if ($m.Info.Id) { [void]$ids.Add($m.Info.Id) }; foreach ($x in $m.Info.Nested) { [void]$ids.Add($x) } }
+            if ($m.Info.Id) { [void]$ids.Add($m.Info.Id) }
+            foreach ($x in $m.Info.Nested) { [void]$ids.Add($x) }
         }
-        $logs += Read-InstanceLogs $i $ids $names
+        $logs += Get-LogSummary $i $logFiles[$i.Label] $parsed $ids $names
     }
 
     Write-Host '  [4/5] Versions, packs et jeu en cours...'
     $packs = @(); $versions = @()
     foreach ($i in $instances) { $packs += @(Test-ResourcePacks $i); $versions += @(Test-GameFolders $i) }
-    Test-RunningGames $games $mods $instances
+    Test-VersionJars
+    Test-RunningGames $games
     if ($Cfg.extendedScan) { Test-Elsewhere }
 
     # ---- Rapport
@@ -717,6 +867,7 @@ function Start-Check {
     $r.Add(''); $r.Add("=== VERSIONS ($($versions.Count)) ==="); foreach ($v in $versions) { $r.Add((Protect-Text $v)) }
     $r.Add(''); $r.Add("=== PACKS DE TEXTURES ($($packs.Count)) ==="); foreach ($p in $packs) { $r.Add((Protect-Text $p)) }
     if ($ReadErrors.Count) { $r.Add(''); $r.Add("=== NON VÉRIFIÉ ($($ReadErrors.Count)) ==="); foreach ($e in $ReadErrors) { $r.Add($e) } }
+    $r.Add(''); $r.Add("Analyse faite en $([Math]::Round($timer.Elapsed.TotalSeconds, 1)) s.")
     $safe = "$Code" -replace '[^\w-]', ''; if (-not $safe) { $safe = Get-Date -Format 'yyyyMMdd-HHmmss' }
     $path = Join-Path ([IO.Path]::GetTempPath()) "verif-minecraft-$safe.txt"
     [IO.File]::WriteAllLines($path, $r, (New-Object Text.UTF8Encoding($true)))

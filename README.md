@@ -23,6 +23,12 @@ Tes webhooks restent dans `staff.config.json`, sur ton PC. Ne mets jamais ce fic
 
 Si le joueur refuse, rien n'est lu ni envoyé.
 
+## Launchers couverts
+
+Minecraft Java : launcher officiel, Modrinth, CurseForge, Prism, MultiMC, PolyMC, ATLauncher, GDLauncher, FTB, Technic, TLauncher, HMCL, Lunar, Feather, LabyMod, Badlion, Salwyrr et NoRisk.
+
+Les autres launchers et les dossiers déplacés sont cherchés d'après leur nom ou leur contenu (dossier `mods` à côté de `config`, `logs`, `saves`...), sur tous les disques, sur quelques niveaux de profondeur. Le jeu ouvert est retrouvé où qu'il soit, si le launcher indique son dossier au lancement. Bedrock n'est pas analysé.
+
 ## Lire le résultat
 
 | Verdict | Sens |
@@ -58,6 +64,6 @@ Pour chaque mod :
 
 ## Données
 
-Lu : dossiers et logs Minecraft, options de lancement et DLL du jeu en cours, et les noms de fichiers cités plus haut si `extendedScan` est actif. Envoyé au staff : liste des mods, traces, pseudos Minecraft. Envoyé à Modrinth : empreintes SHA-1 des mods.
+Lu : noms de dossiers des disques (pour trouver les installations), dossiers et logs Minecraft, options de lancement et DLL du jeu en cours, et les noms de fichiers cités plus haut si `extendedScan` est actif. Envoyé au staff : liste des mods, traces, pseudos Minecraft. Envoyé à Modrinth : empreintes SHA-1 des mods.
 
 Mots de passe, comptes, navigateur et messages ne sont jamais lus. Le chat du jeu n'est pas transmis. Jetons, adresses IP et emails sont masqués. Le joueur garde une copie du rapport.
