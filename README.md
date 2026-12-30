@@ -51,6 +51,10 @@ Pour chaque mod :
 - Le script tourne sur le PC du joueur : quelqu'un de doué peut fausser le résultat. D'où le partage d'écran.
 - La commande contient l'adresse du webhook : le joueur peut la voir, envoyer de faux messages ou supprimer le webhook. Utilise un webhook dédié et recrée-le en cas d'abus.
 
+- Le code d'un mod officiel Modrinth n'est analysé que pour le jeu ouvert. Dans les autres installations, seuls son nom et son empreinte sont vérifiés.
+- L'analyse du code des mods s'arrête vers 60 secondes. Les mods non lus sont alors marqués `A VERIFIER`.
+- Si rien ne bouge dans la fenêtre, demande au joueur d'appuyer sur Entrée : un clic dedans peut la mettre en pause.
+
 ## Personnaliser
 
 `config.json` :

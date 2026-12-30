@@ -108,7 +108,7 @@ using System.Web.Script.Serialization;
 namespace McVerif {
   public class Jar {
     public string Path = "", Sha1 = "", Error = "", Id = "", Name = "", Version = "", Loader = "";
-    public bool IsZip, Partial; public int Classes, ShortClasses;
+    public bool IsZip, Partial, Deep = true; public int Classes, ShortClasses;
     public HashSet<string> Cheats = new HashSet<string>(), Words = new HashSet<string>(), Nested = new HashSet<string>(), Names = new HashSet<string>();
   }
   public class Log {
@@ -122,17 +122,32 @@ namespace McVerif {
     static FileStream Open(string p) { return new FileStream(p, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete, 1 << 16); }
 
     // ---- Mods
+    public static int Done, Total;
+    public static Task<Jar[]> HashAsync(string[] paths) { Done = 0; Total = paths.Length; return Task.Run(() => Hash(paths)); }
+    public static Task ScanAsync(Jar[] jars, string[] labels, string[] patterns, string[] packages, string[] names, int maxMs) { Done = 0; Total = jars.Length; return Task.Run(() => Scan(jars, labels, patterns, packages, names, maxMs)); }
+
+    // Une archive sans extension de mod n'est retenue que si elle contient du code Java ou une fiche de mod.
+    static bool LooksLikeMod(Stream f, string path) {
+      string n = path.ToLowerInvariant();
+      if (n.EndsWith(".jar") || n.EndsWith(".jar.disabled") || n.EndsWith(".litemod")) return true;
+      f.Position = 0;
+      try { using (var z = new ZipArchive(f, ZipArchiveMode.Read, true)) foreach (var e in z.Entries) if (e.FullName.EndsWith(".class") || e.FullName == "fabric.mod.json" || e.FullName == "mcmod.info" || e.FullName == "META-INF/mods.toml") return true; } catch { }
+      return false;
+    }
+
     public static Jar[] Hash(string[] paths) {
       var res = new Jar[paths.Length];
       Parallel.For(0, paths.Length, Par(), i => {
         var j = new Jar(); j.Path = paths[i]; res[i] = j;
         try {
           using (var f = Open(paths[i])) {
-            j.IsZip = f.ReadByte() == 0x50 && f.ReadByte() == 0x4B;
+            j.IsZip = f.ReadByte() == 0x50 && f.ReadByte() == 0x4B && LooksLikeMod(f, paths[i]);
             f.Position = 0;
-            using (var sha = SHA1.Create()) j.Sha1 = BitConverter.ToString(sha.ComputeHash(f)).Replace("-", "").ToLowerInvariant();
+            if (j.IsZip && f.Length > 500L << 20) j.Error = "fichier de plus de 500 Mo, non analysé";
+            else if (j.IsZip) using (var sha = SHA1.Create()) j.Sha1 = BitConverter.ToString(sha.ComputeHash(f)).Replace("-", "").ToLowerInvariant();
           }
         } catch (Exception e) { j.Error = e.Message; }
+        System.Threading.Interlocked.Increment(ref Done);
       });
       return res;
     }
@@ -150,15 +165,18 @@ namespace McVerif {
       }
     }
 
-    public static void Scan(Jar[] jars, string[] labels, string[] patterns, string[] packages, string[] packageNames) {
+    public static void Scan(Jar[] jars, string[] labels, string[] patterns, string[] packages, string[] packageNames, int maxMs) {
+      var all = Stopwatch.StartNew();
       var opt = RegexOptions.Compiled | RegexOptions.IgnoreCase | RegexOptions.CultureInvariant;
       var rx = new Regex[patterns.Length];
       for (int i = 0; i < rx.Length; i++) rx[i] = new Regex(patterns[i], opt);
       var any = new Regex(string.Join("|", patterns), opt);
       Parallel.ForEach(System.Collections.Concurrent.Partitioner.Create(jars, true), Par(), j => {
+        if (all.ElapsedMilliseconds > maxMs) { j.Error = "temps d'analyse dépassé, mod non lu"; System.Threading.Interlocked.Increment(ref Done); return; }
         var w = new Words(); w.Labels = labels; w.Rx = rx; w.Any = any; w.Jar = j;
         try { using (var f = Open(j.Path)) ScanZip(f, 0, j, w, packages, packageNames, Stopwatch.StartNew()); w.Flush(); }
         catch (Exception e) { j.Error = e.Message; }
+        System.Threading.Interlocked.Increment(ref Done);
       });
     }
 
@@ -199,7 +217,7 @@ namespace McVerif {
             if (e.Name.Length <= 9 && !n.StartsWith("notch/", StringComparison.Ordinal)) j.ShortClasses++;
             for (int i = 0; i < pk.Length; i++) if (n.StartsWith(pk[i], StringComparison.OrdinalIgnoreCase)) j.Cheats.Add(pn[i]);
           }
-          if (cls || json) {
+          if (j.Deep && (cls || json)) {
             if (e.Length > 4 << 20 || t.Elapsed.TotalSeconds > 20) { j.Partial = true; continue; }
             var b = Bytes(e);
             if (json) w.Test(Encoding.UTF8.GetString(b)); else if (!Pool(b, w)) w.Test(Latin1.GetString(b));
@@ -289,10 +307,23 @@ namespace McVerif {
       return mods || File.Exists(Path.Combine(p, "logs\\latest.log")) || Directory.Exists(Path.Combine(p, "logs\\game")) || (versions && (File.Exists(Path.Combine(p, "options.txt")) || File.Exists(Path.Combine(p, "launcher_profiles.json"))));
     }
 
+    static bool HasJar(string p, int depth) {
+      try { foreach (var f in Directory.EnumerateFiles(p, "*.jar*")) return true; foreach (var f in Directory.EnumerateFiles(p, "*.litemod")) return true; } catch { return false; }
+      if (depth > 0) { int n = 0; foreach (var d in Dirs(p)) { if (++n > 50) break; if (HasJar(d, depth - 1)) return true; } }
+      return false;
+    }
+    // Écarte les autres jeux qui ont eux aussi un dossier "mods" (Farming Simulator, Skyrim...).
+    static bool IsMinecraft(string p, string[] sub) {
+      if (File.Exists(Path.Combine(p, "logs\\latest.log")) || File.Exists(Path.Combine(p, "launcher_profiles.json")) || Directory.Exists(Path.Combine(p, "logs\\game"))) return true;
+      if (File.Exists(Path.Combine(p, "options.txt")) && Directory.Exists(Path.Combine(p, "resourcepacks"))) return true;
+      foreach (var d in sub) if (IsModDir(d) && HasJar(d, 2)) return true;
+      return Directory.Exists(Path.Combine(p, "versions")) && Directory.Exists(Path.Combine(p, "libraries"));
+    }
+
     static void Walk(string p, int depth, List<string> found, HashSet<string> seen, Stopwatch t, int max) {
       if (!seen.Add(p) || t.ElapsedMilliseconds > max) return;
       var sub = Dirs(p);
-      if (Test(p, sub, false)) found.Add(p);
+      if (Test(p, sub, false) && IsMinecraft(p, sub)) found.Add(p);
       if (depth > 0) foreach (var d in sub) if (!Skip.Contains(Path.GetFileName(d)) && !IsModDir(d)) Walk(d, depth - 1, found, seen, t, max);
     }
 
@@ -421,6 +452,11 @@ function Get-Instances($Games) {
 
 # ---------------------------------------------------------------- Analyse des mods
 
+function Wait-Engine($Task, [string]$Label) {
+    while (-not $Task.Wait(250)) { Write-Host ("`r        $Label : $([McVerif.Engine]::Done) / $([McVerif.Engine]::Total)   ") -NoNewline }
+    Write-Host ("`r        $Label : $([McVerif.Engine]::Done) / $([McVerif.Engine]::Total)   ")
+}
+
 function Get-AllMods($Instances, $Games) {
     $files = New-Object Collections.ArrayList; $owner = New-Object Collections.ArrayList
     foreach ($i in $Instances) {
@@ -437,7 +473,9 @@ function Get-AllMods($Instances, $Games) {
     }
     $out = New-Object Collections.ArrayList
     if (-not $files.Count) { return , $out }
-    $info = [McVerif.Engine]::Hash([string[]]@($files | ForEach-Object FullName))
+    $task = [McVerif.Engine]::HashAsync([string[]]@($files | ForEach-Object FullName))
+    Wait-Engine $task 'fichiers identifiés'
+    $info = $task.Result
     for ($n = 0; $n -lt $files.Count; $n++) {
         $f = $files[$n]; $j = $info[$n]
         if ($j.Error) { [void]$ReadErrors.Add((Protect-Line "$($f.FullName) : $($j.Error)")); Add-Finding 1 'Mod' "Mod illisible : $($f.Name) [$($owner[$n])]" $j.Error; continue }
@@ -457,8 +495,14 @@ function Read-AllMods($Mods) {
     $unique = @{}
     foreach ($m in $Mods) { if ($unique.ContainsKey($m.Sha1)) { $m.Info = $unique[$m.Sha1] } else { $unique[$m.Sha1] = $m.Info } }
     if (-not $unique.Count) { return }
+    # Le code des mods officiels n'est relu que pour le jeu ouvert : ailleurs, l'empreinte Modrinth suffit.
+    foreach ($m in $Mods) { $m.Info.Deep = $false }
+    foreach ($m in $Mods) { if (-not $m.Modrinth -or $m.Instance -like '*(en cours)*') { $m.Info.Deep = $true } }
     $keys = [string[]]@($PackageMap.Keys)
-    [McVerif.Engine]::Scan([McVerif.Jar[]]@($unique.Values), [string[]]@($Sig.strings | ForEach-Object label), [string[]]@($Sig.strings | ForEach-Object regex), $keys, [string[]]@($keys | ForEach-Object { $PackageMap[$_] }))
+    # Mods non officiels en premier, au cas où la limite de temps serait atteinte.
+    $order = @($unique.Values | Sort-Object { -not $_.Deep })
+    $task = [McVerif.Engine]::ScanAsync([McVerif.Jar[]]$order, [string[]]@($Sig.strings | ForEach-Object label), [string[]]@($Sig.strings | ForEach-Object regex), $keys, [string[]]@($keys | ForEach-Object { $PackageMap[$_] }), 60000)
+    Wait-Engine $task 'mods analysés'
 }
 
 # Demande à Modrinth quels fichiers sont des versions officielles (seules les empreintes SHA-1 sont envoyées).
@@ -507,7 +551,7 @@ function Set-ModVerdict($Mod, [bool]$ModrinthOk) {
         $Mod.From = Get-DownloadHost $Mod.Path
         if ($i.Classes -ge 15 -and ($i.ShortClasses / $i.Classes) -ge 0.6) { $Mod.Level = [Math]::Max($Mod.Level, 1); $Mod.Why += 'Code obfusqué (noms de classes masqués)' }
         if ($ModrinthOk -and @($Sig.popularIds) -contains $i.Id) { $Mod.Level = [Math]::Max($Mod.Level, 1); $Mod.Why += "Se présente comme '$($i.Id)' mais ce fichier n'est pas une version officielle Modrinth" }
-        if ($i.Error) { $Mod.Level = [Math]::Max($Mod.Level, 1); $Mod.Why += "Archive illisible : $($i.Error)" }
+        if ($i.Error) { $Mod.Level = [Math]::Max($Mod.Level, 1); $Mod.Why += "Mod non analysé : $($i.Error)" }
         elseif ($i.Partial) { $Mod.Why += 'Analyse partielle (fichier trop gros ou illisible en partie)' }
     }
     if ($Mod.Odd) { $Mod.Level = [Math]::Max($Mod.Level, 2); $Mod.Why += 'Mod caché sous une autre extension' }
