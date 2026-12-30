@@ -41,7 +41,10 @@ if ($cfg.webhookMods) { $cmd += " -WebhookMods $(& $q $cfg.webhookMods)" }
 if ($cfg.webhookLogs) { $cmd += " -WebhookLogs $(& $q $cfg.webhookLogs)" }
 $cmd += " -Code $(& $q $code) -Staff $(& $q $cfg.staff) -Joueur $(& $q $player)"
 
+# Passe par powershell.exe pour marcher aussi si le joueur colle dans l'invite de commandes (cmd).
+$cmd = 'powershell -NoProfile -Command "' + ($cmd -replace '["$`%]', '') + '"'
+
 Set-Clipboard -Value $cmd
 Write-Host "`nCode de la vérification : $code" -ForegroundColor Yellow
-Write-Host "Commande copiée. Le joueur la colle dans PowerShell :`n"
+Write-Host "Commande copiée. Le joueur la colle dans PowerShell ou dans l'invite de commandes :`n"
 Write-Host "$cmd`n" -ForegroundColor Gray

@@ -18,7 +18,7 @@ Tes webhooks restent dans `staff.config.json`, sur ton PC. Ne mets jamais ce fic
 
 1. Demande au joueur de partager son écran et de **garder son jeu ouvert**.
 2. Lance `staff.cmd` et tape son pseudo. La commande est copiée, avec un code unique.
-3. Le joueur la colle dans PowerShell, lit ce qui est analysé, et tape `OUI`.
+3. Le joueur la colle dans PowerShell (ou l'invite de commandes), lit ce qui est analysé, et tape `OUI`.
 4. Vérifie que le code du récap est bien celui affiché chez toi.
 
 Si le joueur refuse, rien n'est lu ni envoyé.
